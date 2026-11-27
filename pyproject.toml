@@ -1,0 +1,10 @@
+[project]
+name = "basex-ideas"
+version = "0.1.0"
+description = "Ingest TED monthly packages into BaseX and query efac:Organization"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31",
+    "pyyaml>=6.0",
+    "rdflib==7.1.4",
+]

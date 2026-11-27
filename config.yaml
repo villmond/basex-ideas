@@ -1,0 +1,24 @@
+basex:
+  url: https://basex.orb.local   # REST API is served under <url>/rest
+  username: admin
+  password: change-me
+  database: ted
+  verify_tls: false
+  # Optional: path of temp_dir as seen by the BaseX server (shared folder).
+  # When set, XML files are bulk-loaded from there instead of one HTTP PUT per file.
+  server_temp_dir: /opt/basex/import
+
+ted:
+  package_url: https://ted.europa.eu/packages/monthly/{month}
+
+temp_dir: ./tmp
+
+rdf:
+  # Base IRI used to mint resource IRIs ({base} in the mapping).
+  # The ePO mapping uses the official TED resource namespace, so organization
+  # IRIs match those published by TED; use your own namespace if preferred.
+  base_iri: http://data.europa.eu/a4g/resource/
+  # YAML file describing the XML -> RDF mapping (see README):
+  #   mapping.yaml        eProcurement Ontology (ePO 4.x), modelled on the official TED mappings
+  #   mapping-semic.yaml  generic SEMIC/W3C vocabularies (org, legal, locn, vcard)
+  mapping: mapping.yaml

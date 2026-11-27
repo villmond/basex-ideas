@@ -1,0 +1,191 @@
+# XML -> RDF mapping for efac:Organization query results, targeting the
+# eProcurement Ontology (ePO 4.x).
+#
+# Modelled on the official OP-TED eForms -> ePO RML mappings
+# (https://github.com/OP-TED/ted-rdf-mapping-eforms, src/mappings/Organization.rml.ttl,
+# ContactPoint.rml.ttl, Business-can_v1.8+.rml.ttl and controlled-lists.rml.ttl):
+# same classes, predicates, controlled-vocabulary IRIs and, where possible, the same IRIs.
+#
+# Differences from the official mappings:
+#  - Language tags use the official language.csv table (non-trivial entries below;
+#    all other codes lower-case to the same value).
+#  - Only data inside efac:Organization is available. Properties the official suite
+#    derives from other parts of the notice are not produced: epo:hasAlias (Tenderer),
+#    epo:hasMainActivity / epo:hasBuyerLegalType (cac:ContractingParty), roles
+#    (Buyer, LeadBuyer, CPBs, ...) and the UBO person details (efac:Organizations/
+#    efac:UltimateBeneficialOwner). Endpoint IDs are not mapped officially either.
+#
+# Template variables: {base} = rdf.base_iri (official: http://data.europa.eu/a4g/resource/),
+# {notice_id} = /*/cbc:ID[@schemeName='notice-id'], {version} = /*/cbc:VersionID,
+# {notice} = BaseX document name, {xpath} = official path token of the current node
+# (e.g. _ContractAwardNotice1_..._Organization3_Company1_PostalAddress1), as used by
+# the official IRIs of addresses, company contact points and legal identifiers. See README "Configurable RDF mapping" for the syntax.
+
+namespaces:
+  efac: http://data.europa.eu/p27/eforms-ubl-extension-aggregate-components/1
+  efbc: http://data.europa.eu/p27/eforms-ubl-extension-basic-components/1
+  cac: urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2
+  cbc: urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2
+
+prefixes:
+  epo: http://data.europa.eu/a4g/ontology#
+  epd: http://data.europa.eu/a4g/resource/
+  cv: http://data.europa.eu/m8g/          # also used as cpov: / cccev: in the official mappings
+  org: http://www.w3.org/ns/org#
+  locn: http://www.w3.org/ns/locn#
+  adms: http://www.w3.org/ns/adms#
+  skos: http://www.w3.org/2004/02/skos/core#
+  dct: http://purl.org/dc/terms/
+  owl: http://www.w3.org/2002/07/owl#
+  person: http://www.w3.org/ns/person#
+  country: http://publications.europa.eu/resource/authority/country/
+  nuts: http://data.europa.eu/nuts/code/
+  eo-size: http://publications.europa.eu/resource/authority/economic-operator-size/
+
+maps:
+  # eForms languageID (OP code) -> language tag, from the official language.csv
+  languages:
+    {0D0: ca-valencia, 0E0: sr-ME, AAR: aa, ABK: ab, AFR: af, AKA: ak, AMH: am, ARA: ar, ARG: an, ASM: as,
+    AVA: av, AVE: ae, AYM: ay, AZE: az, BAK: ba, BAM: bm, BEL: be, BEN: bn, BIS: bi, BOD: bo, BOS: bs,
+    BRE: br, BUL: bg, CAT: ca, CES: cs, CHA: ch, CHE: ce, CHU: cu, CHV: cv, COR: kw, COS: co, CRE: cr,
+    CYM: cy, DAN: da, DEU: de, DIV: dv, DZO: dz, ELL: el, ENG: en, EPO: eo, EST: et, EUS: eu, EWE: ee,
+    FAO: fo, FAS: fa, FIJ: fj, FIN: fi, FRA: fr, FRY: fy, FUL: ff, GLA: gd, GLE: ga, GLG: gl, GLV: gv,
+    GRN: gn, GUJ: gu, HAT: ht, HAU: ha, HBS: sh, HEB: he, HER: hz, HIN: hi, HMO: ho, HRV: hr, HUN: hu,
+    HYE: hy, IBO: ig, IDO: io, III: ii, IKU: iu, ILE: ie, INA: ia, IND: id, IPK: ik, ISL: is, ITA: it,
+    JAV: jv, JPN: ja, KAL: kl, KAN: kn, KAS: ks, KAT: ka, KAU: kr, KAZ: kk, KHM: km, KIK: ki, KIN: rw,
+    KIR: ky, KOM: kv, KON: kg, KOR: ko, KUA: kj, KUR: ku, LAO: lo, LAT: la, LAV: lv, LIM: li, LIN: ln,
+    LIT: lt, LTZ: lb, LUB: lu, LUG: lg, MAH: mh, MAL: ml, MAR: mr, MKD: mk, MLG: mg, MLT: mt, MOL: mo,
+    MON: mn, MRI: mi, MSA: ms, MYA: my, NAU: na, NAV: nv, NBL: nr, NDE: nd, NDO: ng, NEP: ne, NLD: nl,
+    NNO: nn, NOB: nb, NOR: 'no', NYA: ny, OCI: oc, OJI: oj, ORI: or, ORM: om, OSS: os, PAN: pa, PLI: pi,
+    POL: pl, POR: pt, PUS: ps, QUE: qu, ROH: rm, RON: ro, RUN: rn, RUS: ru, SAG: sg, SAN: sa, SIN: si,
+    SLK: sk, SLV: sl, SME: se, SMO: sm, SNA: sn, SND: sd, SOM: so, SOT: st, SPA: es, SQI: sq, SRD: sc,
+    SRP: sr, SSW: ss, SUN: su, SWA: sw, SWE: sv, TAH: ty, TAM: ta, TAT: tt, TEL: te, TGK: tg, TGL: tl,
+    THA: th, TIR: ti, TON: to, TSN: tn, TSO: ts, TUK: tk, TUR: tr, TWI: tw, UIG: ug, UKR: uk, URD: ur,
+    UZB: uz, VEN: ve, VIE: vi, VOL: vo, WLN: wa, WOL: wo, XHO: xh, YID: yi, YOR: yo, ZHA: za, ZHO: zh,
+    ZUL: zu}
+
+fragments:
+  # MG-Address (cac:PostalAddress of company or touch point)
+  address:
+    - predicate: locn:fullAddress          # BT-16, BT-510(a|b|c), BT-512, BT-513, BT-514
+      paths: [cbc:Department, cbc:StreetName, cbc:AdditionalStreetName, cac:AddressLine/cbc:Line,
+              cbc:CityName, cbc:PostalZone, cac:Country/cbc:IdentificationCode]
+      join: ", "
+      require: [cbc:Department, cbc:StreetName, cbc:AdditionalStreetName, cac:AddressLine/cbc:Line]
+    - {predicate: locn:postName, path: cbc:CityName}                          # BT-513
+    - {predicate: locn:postCode, path: cbc:PostalZone}                        # BT-512
+    - {predicate: epo:hasNutsCode, path: cbc:CountrySubentityCode,            # BT-507
+       template: "http://data.europa.eu/nuts/code/{value}"}
+    - {predicate: epo:hasCountryCode, path: cac:Country/cbc:IdentificationCode,  # BT-514
+       template: "http://publications.europa.eu/resource/authority/country/{value}"}
+
+  # MG-ContactPoint fields (cac:Contact)
+  contact:
+    - {predicate: epo:hasContactName, path: cbc:Name}                         # BT-502
+    - {predicate: cv:email, path: cbc:ElectronicMail}                         # BT-506
+    - {predicate: cv:telephone, path: cbc:Telephone}                          # BT-503
+    - {predicate: epo:hasFax, path: cbc:Telefax}                              # BT-739
+
+root:
+  select: efac:Organization
+  require: efac:Company
+  vars:
+    id: efac:Company/cac:PartyIdentification/cbc:ID
+    web: efac:Company/cbc:WebsiteURI
+  iri: "{base}{notice_id}-{version}/Organization/{id}"
+  types: [org:Organization]
+  properties:
+    - context: efac:Company
+      properties:
+        # BT-500 Organisation Name
+        - {predicate: epo:hasLegalName, path: cac:PartyName/cbc:Name, lang_attr: languageID, lang_map: languages}
+
+        # OPT-200 Organisation Technical Identifier
+        - predicate: adms:identifier
+          require: cac:PartyIdentification/cbc:ID
+          object:
+            iri: "{base}{notice_id}-{version}/Identifier/{id}"
+            types: [adms:Identifier]
+            properties:
+              - {predicate: skos:notation, path: cac:PartyIdentification/cbc:ID}
+              - {predicate: epo:hasScheme, path: cac:PartyIdentification/cbc:ID/@schemeName}
+
+        # BT-501 Organisation Identifier (legal)
+        - predicate: epo:hasLegalIdentifier
+          path: cac:PartyLegalEntity
+          object:
+            require: cbc:CompanyID
+            iri: "{base}{notice_id}-{version}/Organization/Identifier${xpath}"
+            types: [adms:Identifier]
+            properties:
+              - {predicate: skos:notation, path: cbc:CompanyID}
+
+        # BT-165 Winner Size -> the organization is also an epo:Business
+        - {predicate: rdf:type, path: efbc:CompanySizeCode, template: "http://data.europa.eu/a4g/ontology#Business"}
+        - {predicate: epo:hasBusinessSize, path: efbc:CompanySizeCode,
+           template: "http://publications.europa.eu/resource/authority/economic-operator-size/{value}"}
+
+        # Registered address
+        - predicate: cv:registeredAddress
+          path: cac:PostalAddress
+          object:
+            iri: "{base}{notice_id}-{version}/CompanyAddress${xpath}"
+            types: [locn:Address]
+            properties:
+              - include: address
+
+        # Primary contact point (only if it carries contact data)
+        - predicate: epo:hasPrimaryContactPoint
+          path: cac:Contact
+          object:
+            require: [cbc:Name, cbc:ElectronicMail, cbc:Telephone, cbc:Telefax]
+            iri: "{base}{notice_id}-{version}/CompanyContactPoint${xpath}"
+            types: [cv:ContactPoint]
+            properties:
+              - include: contact
+              # BT-505 Organisation Internet Address
+              - {predicate: epo:hasInternetAddress, literal_template: "{web}", datatype: xsd:anyURI}
+
+    # BT-746 Winner Listed (MG-Business under ND-Organization, Business-can.rml.ttl)
+    - {predicate: rdf:type, path: efbc:ListedOnRegulatedMarketIndicator, template: "http://data.europa.eu/a4g/ontology#Business"}
+    - {predicate: epo:isListedCompany, path: efbc:ListedOnRegulatedMarketIndicator, datatype: xsd:boolean}
+
+    # OPT-302 Beneficial Owner Reference (MG-Business under ND-OrganizationUboReference)
+    - {predicate: rdf:type, path: efac:UltimateBeneficialOwner/cbc:ID, template: "http://data.europa.eu/a4g/ontology#Business"}
+    - predicate: epo:hasBeneficialOwner
+      path: efac:UltimateBeneficialOwner
+      object:
+        require: cbc:ID
+        vars: {ubo: cbc:ID}
+        iri: "{base}{notice_id}-{version}/Person/{ubo}"
+        types: [person:Person]
+
+    # Touch points: placeholder organization linked with owl:sameAs (as in the official
+    # X-ContactPoint-Organization map) ...
+    - predicate: owl:sameAs
+      inverse: true
+      path: efac:TouchPoint
+      object:
+        vars: {tp: cac:PartyIdentification/cbc:ID}
+        iri: "{base}{notice_id}-{version}/Organization/{tp}"
+        types: [org:Organization]
+
+    # ... and the touch point itself as a contact point (MG-ContactPoint under ND-Touchpoint)
+    - path: efac:TouchPoint
+      object:
+        vars: {tp: cac:PartyIdentification/cbc:ID}
+        iri: "{base}{notice_id}-{version}/TouchPoint/{tp}"
+        types: [cv:ContactPoint]
+        properties:
+          - {predicate: dct:description, path: cac:PartyName/cbc:Name, lang_attr: languageID, lang_map: languages}  # BT-500
+          - {predicate: epo:hasInternetAddress, path: cbc:WebsiteURI, datatype: xsd:anyURI}                        # BT-505
+          - predicate: locn:address
+            path: cac:PostalAddress
+            object:
+              iri: "{base}{notice_id}-{version}/TouchPointAddress${xpath}"
+              types: [locn:Address]
+              properties:
+                - include: address
+          - context: cac:Contact
+            properties:
+              - include: contact

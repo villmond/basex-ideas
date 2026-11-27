@@ -1,0 +1,134 @@
+# XML -> RDF mapping for efac:Organization query results.
+# Interpreted by ted_rdf.py; see README "Configurable RDF mapping" for the full syntax.
+#
+# Template placeholders (in iri / template / prefix values):
+#   {base}     rdf.base_iri from config.yaml
+#   {notice}   source document name in BaseX, without ".xml"
+#   {subject}  IRI of the current subject resource
+#   {value}    matched value, percent-encoded for use in IRIs
+#   {raw}      matched value, unencoded
+#   {<var>}    any variable declared under "vars" (percent-encoded)
+# A resource whose IRI template references a missing variable becomes a blank node.
+
+# XML namespace prefixes usable in paths
+namespaces:
+  efac: http://data.europa.eu/p27/eforms-ubl-extension-aggregate-components/1
+  efbc: http://data.europa.eu/p27/eforms-ubl-extension-basic-components/1
+  cac: urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2
+  cbc: urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2
+
+# RDF prefixes usable in predicates, types and datatypes (also emitted in Turtle)
+prefixes:
+  org: http://www.w3.org/ns/org#
+  legal: http://www.w3.org/ns/legal#
+  locn: http://www.w3.org/ns/locn#
+  vcard: http://www.w3.org/2006/vcard/ns#
+  adms: http://www.w3.org/ns/adms#
+  foaf: http://xmlns.com/foaf/0.1/
+  skos: http://www.w3.org/2004/02/skos/core#
+  xsd: http://www.w3.org/2001/XMLSchema#
+  country: http://publications.europa.eu/resource/authority/country/
+  nuts: http://data.europa.eu/nuts/code/
+  ted: "{base}ontology#"
+
+# Value maps, referenced by name from a property's "lang_map" or "value_map"
+maps:
+  # eForms languageID (ISO 639-2/B) -> BCP 47; unmapped codes are lower-cased
+  languages: {ENG: en, FRA: fr, DEU: de, ITA: it, SPA: es, POR: pt, NLD: nl, POL: pl,
+              CES: cs, SLK: sk, SLV: sl, HRV: hr, HUN: hu, RON: ro, BUL: bg, ELL: el,
+              DAN: da, SWE: sv, FIN: fi, EST: et, LAV: lv, LIT: lt, MLT: mt, GLE: ga,
+              NOR: "no", ISL: is}
+
+# Reusable property lists, pulled in with "- include: <name>"
+fragments:
+  party:   # common to efac:Company and efac:TouchPoint
+    - predicate: foaf:homepage
+      path: cbc:WebsiteURI
+      as: iri
+    - predicate: ted:endpoint
+      path: cbc:EndpointID
+    - predicate: adms:identifier
+      path: cac:PartyLegalEntity/cbc:CompanyID
+      object:
+        iri: "{subject}/id/{value}"
+        types: [adms:Identifier]
+        properties:
+          - predicate: skos:notation
+            path: .
+    - predicate: ted:contactPoint
+      path: cac:Contact
+      object:
+        iri: "{subject}/contact"
+        types: [vcard:Kind]
+        properties:
+          - {predicate: vcard:fn, path: cbc:Name}
+          - {predicate: vcard:hasEmail, path: cbc:ElectronicMail, template: "mailto:{value}", strip_spaces: true}
+          - {predicate: vcard:hasTelephone, path: cbc:Telephone, template: "tel:{value}", strip_spaces: true}
+          - {predicate: ted:fax, path: cbc:Telefax, template: "tel:{value}", strip_spaces: true}
+          - {predicate: vcard:title, path: cbc:JobTitle}
+          - {predicate: vcard:organization-unit, path: cbc:Department}
+          - {predicate: vcard:hasUID, path: cbc:ID}
+
+  address:   # cac:PostalAddress content
+    - {predicate: locn:thoroughfare, path: cbc:StreetName}
+    - {predicate: locn:addressArea, path: cbc:AdditionalStreetName}
+    - {predicate: locn:postName, path: cbc:CityName}
+    - {predicate: locn:postCode, path: cbc:PostalZone}
+    - {predicate: locn:poBox, path: cbc:Postbox}
+    - {predicate: locn:adminUnitL2, path: cbc:CountrySubentity}
+    - {predicate: locn:locatorDesignator, path: cbc:Department}
+    - {predicate: locn:fullAddress, path: cac:AddressLine/cbc:Line, join: ", "}
+    - {predicate: locn:adminUnitL2, path: cbc:CountrySubentityCode, template: "http://data.europa.eu/nuts/code/{value}"}
+    - {predicate: locn:adminUnitL1, path: cac:Country/cbc:IdentificationCode, template: "http://publications.europa.eu/resource/authority/country/{value}"}
+    - {predicate: locn:adminUnitL1, path: cac:Country/cbc:Name}
+
+# Root resource: one per element matched by "select" inside each query result
+root:
+  select: efac:Organization
+  require: efac:Company                     # skip matches without this child
+  vars:
+    id: efac:Company/cac:PartyIdentification/cbc:ID
+  iri: "{base}notice/{notice}/organization/{id}"
+  types: [org:Organization]
+  properties:
+    - {predicate: org:identifier, path: efac:Company/cac:PartyIdentification/cbc:ID}
+    - {predicate: ted:notice, value_template: "{base}notice/{notice}"}
+    - {predicate: ted:groupLeadIndicator, path: efbc:GroupLeadIndicator, datatype: xsd:boolean}
+    - {predicate: ted:awardingCPBIndicator, path: efbc:AwardingCPBIndicator, datatype: xsd:boolean}
+    - {predicate: ted:acquiringCPBIndicator, path: efbc:AcquiringCPBIndicator, datatype: xsd:boolean}
+    - {predicate: ted:listedOnRegulatedMarketIndicator, path: efbc:ListedOnRegulatedMarketIndicator, datatype: xsd:boolean}
+    - {predicate: ted:naturalPersonIndicator, path: efbc:NaturalPersonIndicator, datatype: xsd:boolean}
+    - {predicate: ted:ultimateBeneficialOwner, path: efac:UltimateBeneficialOwner/cbc:ID, template: "{base}notice/{notice}/ubo/{value}"}
+
+    # Properties evaluated in the context of efac:Company, on the same subject
+    - context: efac:Company
+      properties:
+        - {predicate: legal:legalName, path: cac:PartyName/cbc:Name, lang_attr: languageID, lang_map: languages}
+        - {predicate: ted:companySize, path: efbc:CompanySizeCode}
+        - include: party
+        - predicate: legal:registeredAddress
+          path: cac:PostalAddress
+          object:
+            iri: "{subject}/address"
+            types: [locn:Address]
+            properties:
+              - include: address
+
+    - predicate: org:hasSite
+      path: efac:TouchPoint
+      object:
+        vars:
+          tp: cac:PartyIdentification/cbc:ID
+        iri: "{base}notice/{notice}/organization/{id}/touchpoint/{tp}"
+        types: [org:Site]
+        properties:
+          - {predicate: org:identifier, path: cac:PartyIdentification/cbc:ID}
+          - {predicate: skos:prefLabel, path: cac:PartyName/cbc:Name, lang_attr: languageID, lang_map: languages}
+          - include: party
+          - predicate: locn:address
+            path: cac:PostalAddress
+            object:
+              iri: "{subject}/address"
+              types: [locn:Address]
+              properties:
+                - include: address
