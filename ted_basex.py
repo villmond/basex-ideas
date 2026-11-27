@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Ingest TED monthly packages into BaseX and query efac:Organization."""
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -61,57 +62,122 @@ declare variable $sdk external;
 count(db:get($db)[*/cbc:CustomizationID = $sdk])
 """
 
-# Per-document metadata, stored as one XQuery map in the value resource META_PATH:
-#   db path -> map { publication-date, ojs, notice-publication-id,      (from the notice)
-#                    month, package, source, sha256, size,             (from ingest)
-#                    ingested }
-# Values from the notice come first, then the current ingest info (files loaded in this
-# run also get a new "ingested" time), then any previously stored entry (so a rebuild or
-# a nondestructive ingest keeps the details of untouched documents).
-META_PATH = "meta/documents"
+# Per-document metadata lives in a companion database (default "<db>_meta") with one
+# small XML document per notice, stored under the same path as the notice:
+#   <doc path="..." publication-date="..." ojs="..." notice-publication-id="..."
+#        month="..." package="..." source="..." sha256="..." size="..." ingested="..."/>
+# Lookups by path are direct (db:get), lookups by attribute use the attribute index,
+# which is kept up to date incrementally (UPDINDEX). All writes run in batches, so
+# memory use does not depend on the number of documents.
+META_ATTRS = ["publication-date", "ojs", "notice-publication-id",
+              "month", "package", "source", "sha256", "size", "ingested"]
+LEGACY_META_PATH = "meta/documents"   # older versions: one value resource in the main db
+
+ENSURE_META_DB = """
+declare variable $meta external;
+if (db:exists($meta)) then () else db:create($meta, (), (), map {
+  "attrindex": true(), "attrinclude": "path,notice-publication-id,ojs,publication-date",
+  "textindex": false(), "ftindex": false(), "updindex": true(), "autooptimize": false()
+})
+"""
+
+# Build/refresh the metadata of the given notices (one batch).
+# Order of precedence per attribute: notice content, then ingest info of this run
+# ($ingest, JSON keyed by path), then the previously stored entry. Notices loaded in this
+# run get a new "ingested" time (unless $ingest carries one, e.g. when migrating).
 BUILD_META = """
 declare namespace ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
 declare namespace efext = "http://data.europa.eu/p27/eforms-ubl-extensions/1";
 declare namespace efac = "http://data.europa.eu/p27/eforms-ubl-extension-aggregate-components/1";
 declare namespace efbc = "http://data.europa.eu/p27/eforms-ubl-extension-basic-components/1";
 declare variable $db external;
-declare variable $path external;
+declare variable $meta external;
+declare variable $names external;
 declare variable $ingest external := "{}";
+declare variable $fields external;
+declare variable $now external;   (: one timestamp per run, shared by all batches :)
 let $info := parse-json($ingest)
-let $old := try { db:get-value($db, $path) } catch * { map {} }
-let $now := current-dateTime()
-return db:put-value($db, map:merge(
-  for $d in db:get($db)
-  let $p := db:path($d)
-  let $pub := $d/*/ext:UBLExtensions/ext:UBLExtension/ext:ExtensionContent
-                /efext:EformsExtension/efac:Publication
-  let $date := string($pub/efbc:PublicationDate[1])
-  let $ojs := string($pub/efbc:GazetteID[1])
-  let $npid := string($pub/efbc:NoticePublicationID[1])
-  return map:entry($p, map:merge((
-    map:merge((
-      if ($date) then map { "publication-date":
-        if ($date castable as xs:date) then xs:date($date) else $date } else (),
-      if ($ojs) then map { "ojs": $ojs } else (),
-      if ($npid) then map { "notice-publication-id": $npid } else ()
-    )),
-    $info($p),
-    if (map:contains($info, $p)) then map { "ingested": $now } else (),  (: loaded in this run :)
-    $old($p), map { "ingested": $now }
-  ), map { "duplicates": "use-first" }))
-), $path)
+for $p in tokenize($names, "&#10;")[.]
+let $d := db:get($db, $p)[db:path(.) = $p]
+where exists($d)
+let $pub := $d/*/ext:UBLExtensions/ext:UBLExtension/ext:ExtensionContent
+              /efext:EformsExtension/efac:Publication
+let $old := db:get($meta, $p)/doc
+let $i := $info($p)
+let $values := map {
+  "publication-date": string($pub/efbc:PublicationDate[1]),
+  "ojs": string($pub/efbc:GazetteID[1]),
+  "notice-publication-id": string($pub/efbc:NoticePublicationID[1])
+}
+return db:put($meta, element doc {
+  attribute path { $p },
+  for $k in tokenize($fields, ",")
+  let $v := (
+    $values($k)[.],
+    if (exists($i)) then string($i($k))[.] else (),
+    if ($k = "ingested" and exists($i)) then $now else (),
+    $old/@*[name() = $k]/string()[.],
+    if ($k = "ingested") then $now else ()
+  )[1]
+  where exists($v)
+  return attribute { $k } { $v }
+}, $p)
 """
 
-# Metadata of one document, looked up by db path or by notice publication number
+# Resource paths in [$start, $start + $n) (for batched rebuilds). Uses db:list (paths
+# only, fast at any offset); it also lists non-XML resources, which BUILD_META skips.
+# Note: ranges over db:get() nodes (subsequence, positional predicates) crash BaseX 13.0
+# ("Stream Closed") for batches of 100+ documents, hence the path-based paging.
+DOC_PATHS = """
+declare variable $db external;
+declare variable $start external;
+declare variable $n external;
+string-join(subsequence(db:list($db), xs:integer($start), xs:integer($n)), "&#10;")
+"""
+RESOURCE_COUNT = """
+declare variable $db external;
+count(db:list($db))
+"""
+
+# Delete metadata entries whose notice no longer exists (one batch of metadata docs)
+PRUNE_META = """
+declare variable $db external;
+declare variable $meta external;
+declare variable $start external;
+declare variable $n external;
+for $p in subsequence(db:list($meta), xs:integer($start), xs:integer($n))
+where not(exists(db:get($db, $p)[db:path(.) = $p]))
+return db:delete($meta, $p)
+"""
+
+# Metadata of one document, by db path or by notice publication number (attribute index)
 SHOW_META = """
+declare variable $meta external;
+declare variable $key external;
+let $docs := (db:get($meta, $key)/doc[@path = $key],
+              db:attribute($meta, $key, "notice-publication-id")/..)
+return serialize(map:merge(
+  for $d in $docs
+  return map { string($d/@path): map:merge(
+    for $a in $d/@*[name() != "path"]
+    return map { name($a): if (name($a) = "size") then xs:integer($a) else string($a) }) }
+), map { "method": "json", "indent": true(), "escape-solidus": false() })
+"""
+
+# Legacy value resource (older versions) as JSON, for migration
+LEGACY_META = """
 declare variable $db external;
 declare variable $path external;
-declare variable $key external;
-let $meta := db:get-value($db, $path)
-let $hits := if (map:contains($meta, $key)) then map { $key: $meta($key) }
-             else map:merge(map:for-each($meta, fn($p, $m) {
-               if ($m?notice-publication-id = $key) then map { $p: $m } else () }))
-return serialize($hits, map { "method": "json", "indent": true(), "escape-solidus": false() })
+try { serialize(db:get-value($db, $path), map { "method": "json" }) } catch * { "" }
+"""
+
+# Compact the metadata database and rebuild its index (small: one element per notice)
+OPTIMIZE_META = """
+declare variable $meta external;
+db:optimize($meta, true(), map {
+  "attrindex": true(), "attrinclude": "path,notice-publication-id,ojs,publication-date",
+  "textindex": false(), "ftindex": false(), "updindex": true(), "autooptimize": false()
+})
 """
 
 # Index status of the database (one "key: value" line per property)
@@ -163,12 +229,14 @@ if (db:exists($db)) then () else db:create($db, (), (), map {
 })
 """
 
-# Add or replace every *.xml of a directory visible to the BaseX server
-# (db:put replaces a document stored under the same path, db:add would duplicate it)
-PUT_DIR = """
+# Add or replace the given *.xml files of a directory visible to the BaseX server
+# (db:put replaces a document stored under the same path, db:add would duplicate it).
+# Called once per batch: all updates of one query are held in memory until it ends.
+PUT_FILES = """
 declare variable $db external;
 declare variable $dir external;
-for $f in file:list($dir, false(), "*.xml")
+declare variable $names external;
+for $f in tokenize($names, "&#10;")[.]
 return db:put($db, doc(file:resolve-path($f, $dir)), $f)
 """
 
@@ -196,6 +264,9 @@ class BaseX:
         b = cfg["basex"]
         self.rest = b["url"].rstrip("/") + "/rest"
         self.db = b["database"]
+        self.meta = b.get("meta_database") or f"{self.db}_meta"   # companion metadata db
+        # files per server-side update query (bounds BaseX memory use)
+        self.batch_size = int(b.get("batch_size", 1000))
         self.s = requests.Session()
         self.s.auth = (b["username"], b["password"])
         self.s.verify = bool(b.get("verify_tls", True))
@@ -243,8 +314,15 @@ class BaseX:
                 f"container, or remove basex.server_temp_dir to load over HTTP.\n"
                 f"  The database '{self.db}' was not modified. Run 'make check' to test the shared folder.")
 
-    def put_dir(self, server_dir):
-        self.query(PUT_DIR, {"db": self.db, "dir": server_dir.rstrip("/") + "/"})
+    def put_dir(self, server_dir, names):
+        """Load the named files from server_dir in batches of batch_size (one
+        transaction each), so memory use does not grow with the package size."""
+        names = list(names)
+        for i in range(0, len(names), self.batch_size):
+            batch = names[i:i + self.batch_size]
+            self.query(PUT_FILES, {"db": self.db, "dir": server_dir.rstrip("/") + "/",
+                                   "names": "\n".join(batch)})
+            print(f"  ingested {i + len(batch)}/{len(names)}", file=sys.stderr)
 
     def count_docs(self):
         return int(self.query(TOTAL_COUNT, {"db": self.db}).strip() or 0)
@@ -252,10 +330,70 @@ class BaseX:
     def optimize_db(self):
         self.query(OPTIMIZE, {"db": self.db})
 
-    def build_meta(self, ingest_info=None):
-        """(Re)build the per-document metadata map (see BUILD_META)."""
-        self.query(BUILD_META, {"db": self.db, "path": META_PATH,
-                                "ingest": json.dumps(ingest_info or {})})
+    def meta_exists(self):
+        return self.query("declare variable $m external; db:exists($m)",
+                          {"m": self.meta}).strip() == "true"
+
+    def ensure_meta_db(self):
+        """Create the metadata database if missing; returns True if it was created."""
+        existed = self.meta_exists()
+        if not existed:
+            self.query(ENSURE_META_DB, {"meta": self.meta})
+        return not existed
+
+    def drop_meta_db(self):
+        self.query("declare variable $m external; if (db:exists($m)) then db:drop($m) else ()",
+                   {"m": self.meta})
+
+    def build_meta(self, names, ingest_info=None, label="metadata"):
+        """Write the metadata of the named notices, batch_size notices per transaction."""
+        ingest_info = ingest_info or {}
+        names = list(names)
+        now = getattr(self, "run_started", None) or self._now()
+        for i in range(0, len(names), self.batch_size):
+            batch = names[i:i + self.batch_size]
+            info = {n: ingest_info[n] for n in batch if n in ingest_info}
+            self.query(BUILD_META, {"db": self.db, "meta": self.meta, "names": "\n".join(batch),
+                                    "ingest": json.dumps(info), "fields": ",".join(META_ATTRS),
+                                    "now": now})
+            if len(names) > self.batch_size:
+                print(f"  {label} {i + len(batch)}/{len(names)}", file=sys.stderr)
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def legacy_meta(self):
+        """Entries of the old single-map metadata (value resource), or {}."""
+        text = self.query(LEGACY_META, {"db": self.db, "path": LEGACY_META_PATH}).strip()
+        return json.loads(text) if text else {}
+
+    def rebuild_meta(self):
+        """Rebuild metadata for all notices in batches; migrates legacy metadata and
+        removes entries of notices that no longer exist."""
+        self.ensure_meta_db()
+        self.run_started = getattr(self, "run_started", None) or self._now()
+        legacy = self.legacy_meta()
+        if legacy:
+            print(f"  migrating {len(legacy)} entries of the old '{LEGACY_META_PATH}' map",
+                  file=sys.stderr)
+        total = int(self.query(RESOURCE_COUNT, {"db": self.db}).strip())
+        for start in range(1, total + 1, self.batch_size):
+            names = self.query(DOC_PATHS, {"db": self.db, "start": str(start),
+                                           "n": str(self.batch_size)}).split("\n")
+            names = [n for n in names if n]
+            self.build_meta(names, {n: legacy[n] for n in names if n in legacy})
+            print(f"  metadata {min(start + self.batch_size - 1, total)}/{total}", file=sys.stderr)
+        meta_total = int(self.query(RESOURCE_COUNT, {"db": self.meta}).strip())
+        # prune from the end so deletions do not shift the batches still to visit
+        for start in range(((meta_total - 1) // self.batch_size) * self.batch_size + 1, 0,
+                           -self.batch_size):
+            self.query(PRUNE_META, {"db": self.db, "meta": self.meta,
+                                    "start": str(start), "n": str(self.batch_size)})
+        if legacy:  # migrated: remove the old value resource
+            self.query("declare variable $db external; declare variable $p external; "
+                       "db:delete($db, $p)", {"db": self.db, "p": LEGACY_META_PATH})
+        self.query(OPTIMIZE_META, {"meta": self.meta})
 
     def add(self, name, data):
         r = self.s.put(f"{self.rest}/{quote(self.db)}/{quote(name)}", data=data,
@@ -346,6 +484,7 @@ def cmd_ingest(cfg, months, recreate=True):
     tmp = Path(cfg["temp_dir"]).expanduser().resolve()
     bx = BaseX(cfg)
     server_tmp = cfg["basex"].get("server_temp_dir")  # temp_dir as seen by BaseX
+    bx.run_started = bx._now()                           # "ingested" time of this run
     try:
         clear_dir(tmp)
         xml_dir = tmp / "xml"
@@ -375,7 +514,7 @@ def cmd_ingest(cfg, months, recreate=True):
             before = bx.count_docs()
             print(f"Adding to database '{bx.db}' ({before} documents)", file=sys.stderr)
             if server_tmp:
-                bx.put_dir(server_tmp.rstrip("/") + "/xml")
+                bx.put_dir(server_tmp.rstrip("/") + "/xml", [f.name for f in files])
             else:
                 for i, f in enumerate(files, 1):
                     bx.add(f.name, f.read_bytes())   # REST PUT replaces an existing path
@@ -383,8 +522,13 @@ def cmd_ingest(cfg, months, recreate=True):
                         print(f"  ingested {i}/{len(files)}", file=sys.stderr)
             print("Rebuilding indexes (OPTIMIZE ALL)", file=sys.stderr)
             bx.optimize_db()
-            print("Updating document metadata", file=sys.stderr)
-            bx.build_meta(info)
+            created = bx.ensure_meta_db()
+            if (created and before) or bx.legacy_meta():
+                # existing notices have no entries in the metadata db yet: build them first
+                print(f"Building metadata of existing documents in '{bx.meta}'", file=sys.stderr)
+                bx.rebuild_meta()
+            print(f"Updating document metadata in '{bx.meta}'", file=sys.stderr)
+            bx.build_meta([f.name for f in files], info)
             after = bx.count_docs()
             added = after - before
             print(f"Loaded {len(files)} files into '{bx.db}': {added} added, "
@@ -402,8 +546,10 @@ def cmd_ingest(cfg, months, recreate=True):
                     print(f"  ingested {i}/{len(files)}", file=sys.stderr)
             print("Building indexes (OPTIMIZE ALL)", file=sys.stderr)
             bx.optimize_db()
-        print("Storing document metadata", file=sys.stderr)
-        bx.build_meta(info)
+        print(f"Recreating metadata database '{bx.meta}'", file=sys.stderr)
+        bx.drop_meta_db()
+        bx.ensure_meta_db()
+        bx.build_meta([f.name for f in files], info)
         print(f"Ingested {len(files)} files into '{bx.db}'", file=sys.stderr)
     finally:
         clear_dir(tmp)
@@ -428,17 +574,23 @@ def cmd_query(cfg, name, output, fmt="xml"):
 
 CHECK_QUERY = """
 declare variable $db external;
+declare variable $meta external;
 string-join((
   "version: " || db:system()//version,
   "user: " || user:current(),
+  "max Java heap: " || (try { Q{java:java.lang.Runtime}maxMemory(Q{java:java.lang.Runtime}getRuntime())
+                              idiv 1048576 || " MB" } catch * { "unknown" }),
   "database exists: " || db:exists($db),
   if (db:exists($db)) then (
     let $i := db:info($db)
     return ("documents: " || $i/databaseproperties/documents,
             "size: " || $i/databaseproperties/size,
             "indexes up to date: " || $i/databaseproperties/uptodate,
-            "metadata entries: " || (try { map:size(db:get-value($db, "meta/documents")) }
-                                     catch * { 0 }))
+            "metadata database: " || $meta || (
+              if (db:exists($meta)) then " (" || db:info($meta)/databaseproperties/documents
+                                          || " entries)" else " (missing)"),
+            if (try { exists(db:get-value($db, "meta/documents")) } catch * { false() })
+            then "legacy metadata map: present (run make metadata to migrate)" else ())
   ) else ()
 ), "&#10;")
 """
@@ -488,6 +640,7 @@ def cmd_check(cfg, timeout=10):
         info = bx.s.post(bx.rest, timeout=timeout, headers={"Content-Type": "application/xml"},
                          data=('<query xmlns="http://basex.org/rest"><text>'
                                + escape(CHECK_QUERY) + f'</text><variable name="db" value={quoteattr(bx.db)}/>'
+                               + f'<variable name="meta" value={quoteattr(bx.meta)}/>'
                                + '</query>').encode("utf-8"))
     except requests.RequestException as e:
         print(f"FAIL  request failed: {e}")
@@ -530,6 +683,8 @@ def cmd_check(cfg, timeout=10):
         print("WARN  database does not exist yet; run make ingest or make nondestructive-ingest")
     elif "indexes up to date: false" in info.text:
         print("WARN  indexes are not up to date; run make optimize")
+    elif "(missing)" in info.text or "legacy metadata map" in info.text:
+        print("WARN  metadata database missing or not migrated; run make metadata")
     else:
         print("OK    database ready")
     return rc
@@ -581,11 +736,11 @@ def main():
             cmd_ingest(cfg, a.months, recreate=False)
         elif a.cmd == "metadata":
             bx = BaseX(cfg)
-            print(f"Building metadata of '{bx.db}'", file=sys.stderr)
-            bx.build_meta()
+            print(f"Building metadata of '{bx.db}' in '{bx.meta}'", file=sys.stderr)
+            bx.rebuild_meta()
         elif a.cmd == "show-meta":
             bx = BaseX(cfg)
-            print(bx.query(SHOW_META, {"db": bx.db, "path": META_PATH, "key": a.key}).strip())
+            print(bx.query(SHOW_META, {"meta": bx.meta, "key": a.key}).strip())
         elif a.cmd == "index-info":
             bx = BaseX(cfg)
             print(bx.query(INDEX_INFO, {"db": bx.db}).strip())
@@ -593,6 +748,9 @@ def main():
             bx = BaseX(cfg)
             print(f"Rebuilding indexes of '{bx.db}'", file=sys.stderr)
             bx.optimize_db()
+            if bx.meta_exists():   # compact the metadata database as well
+                print(f"Optimizing metadata database '{bx.meta}'", file=sys.stderr)
+                bx.query(OPTIMIZE_META, {"meta": bx.meta})
         elif a.cmd == "total-count":
             bx = BaseX(cfg)
             print(bx.query(TOTAL_COUNT, {"db": bx.db}).strip())

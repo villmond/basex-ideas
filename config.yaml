@@ -8,6 +8,9 @@ basex:
   # Optional: path of temp_dir as seen by the BaseX server (shared folder).
   # When set, XML files are bulk-loaded from there instead of one HTTP PUT per file.
   server_temp_dir: /opt/basex/import
+  # Files per server-side update query when loading into an existing database
+  # (nondestructive-ingest). Lower it if BaseX reports "Out of main memory".
+  batch_size: 1000
 
 ted:
   package_url: https://ted.europa.eu/packages/monthly/{month}

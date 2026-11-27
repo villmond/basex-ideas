@@ -15,6 +15,8 @@ Requires [uv](https://docs.astral.sh/uv/). Edit `config.yaml`:
 | `ted.package_url` | package URL template, `{month}` is substituted |
 | `temp_dir` | temporary directory (contents deleted after ingestion) |
 | `basex.server_temp_dir` | optional: `temp_dir` as seen by the BaseX server, for fast bulk load |
+| `basex.batch_size` | notices per server-side update query when loading into an existing database and when writing metadata (default 1000; lower it on "Out of main memory") |
+| `basex.meta_database` | optional: name of the metadata database (default `<database>_meta`) |
 | `rdf.base_iri` / `rdf.mapping` | RDF output settings (see [RDF / Turtle output](#rdf--turtle-output)) |
 
 ```
@@ -39,11 +41,12 @@ OK    server reachable
 OK    authenticated
       version: 13.0
       user: admin
+      max Java heap: 2002 MB
       database exists: true
       documents: 71738
       size: 2.7 GB
       indexes up to date: true
-      metadata entries: 71738
+      metadata database: ted_meta (71738 entries)
 OK    database ready
 ```
 
@@ -56,6 +59,7 @@ OK    database ready
 | `FAIL authentication rejected` | wrong `basex.username` / `basex.password` | 3 |
 | `FAIL shared folder: BaseX does not see ...` | `basex.server_temp_dir` is set but the BaseX server cannot see the local `temp_dir` there (missing or wrong bind mount); see [Fast bulk load](#fast-bulk-load-via-a-shared-folder) | 4 |
 | `WARN database does not exist yet` | connection is fine; run `make ingest` or `make nondestructive-ingest` | 0 |
+| `WARN metadata database missing or not migrated` | connection is fine; run `make metadata` | 0 |
 | `WARN indexes are not up to date` | connection is fine; run `make optimize` | 0 |
 
 Each request times out after 10 s. `make check` fails (non-zero exit) on any `FAIL`, so it can be used in scripts or CI. Use `make check CONFIG=other.yaml` to test another configuration.
@@ -96,8 +100,10 @@ Same parameters and download/extract steps as `ingest`, but the database is kept
 - New notices are added. A notice stored under the same name (file names come from the publication number) is replaced, so re-running a month is safe and does not create duplicates. The summary line reports `added` / `replaced` / total.
 - The database is created with the standard index options if it does not exist.
 - Indexes are rebuilt afterwards (`OPTIMIZE ALL`; they are not updated incrementally). This takes about as long as `make optimize` on the full database.
-- Metadata is merged: files loaded in this run get new ingest details and `ingested` time; all other documents keep theirs.
-- With `basex.server_temp_dir`, files are loaded server-side with `db:put` (replacing same-name documents); otherwise one HTTP PUT per file.
+- Metadata: entries for the loaded files are written to the metadata database (new ingest details and `ingested` time); all other entries are kept.
+- With `basex.server_temp_dir`, files are loaded server-side with `db:put` (replacing same-name documents) in batches of `basex.batch_size` files, one transaction per batch; otherwise one HTTP PUT per file.
+
+**Out of main memory.** BaseX keeps all updates of one query in memory until the query ends. The batching bounds this; if BaseX still reports `Out of main memory`, lower `basex.batch_size` (e.g. 200) or give BaseX more heap. The official Docker image reads `BASEX_JVM`, e.g. `-e BASEX_JVM="-Xmx6g"` when (re)creating the container; check the current limit with `make check` (`max Java heap`). A failed batch is rolled back; batches already loaded stay in the database. Running the same `nondestructive-ingest` again is safe: it replaces, never duplicates.
 
 ## Query
 
@@ -112,34 +118,47 @@ Direct use: `uv run python ted_basex.py [-c config.yaml] ingest 2024-1` / `query
 
 ## Document metadata
 
-Ingest stores one XQuery map per database as the value resource `meta/documents` (BaseX value resources; the XML notices are not modified). It maps each document path to:
+Per-notice metadata is stored in a companion database, `<database>_meta` (e.g. `ted_meta`; override with `basex.meta_database`). It holds one small XML document per notice, stored under the same path as the notice; the notices themselves are not modified:
 
-| Key | Source | Type |
-|---|---|---|
-| `publication-date` | `efac:Publication/efbc:PublicationDate` | `xs:date` |
-| `ojs` | `efac:Publication/efbc:GazetteID` (OJS number, e.g. `21/2026`) | string |
-| `notice-publication-id` | `efac:Publication/efbc:NoticePublicationID` (e.g. `00070581-2026`) | string |
-| `month` | month given to `ingest` | string |
-| `package` | package download URL | string |
-| `source` | path inside the package; nested archives joined with `!` | string |
-| `sha256`, `size` | checksum and size of the stored file | string, number |
-| `ingested` | ingest time | `xs:dateTime` |
+```xml
+<doc path="00070581_2026.xml" publication-date="2026-01-30+01:00" ojs="21/2026"
+     notice-publication-id="00070581-2026" month="2026-1"
+     package="https://ted.europa.eu/packages/monthly/2026-1" source="2026-1/…/00070581_2026.xml"
+     sha256="…" size="2826" ingested="2026-11-27T10:07:36.137Z"/>
+```
+
+| Attribute | Source |
+|---|---|
+| `publication-date` | `efac:Publication/efbc:PublicationDate` |
+| `ojs` | `efac:Publication/efbc:GazetteID` (OJS number, e.g. `21/2026`) |
+| `notice-publication-id` | `efac:Publication/efbc:NoticePublicationID` (e.g. `00070581-2026`) |
+| `month`, `package` | month given to the ingest and its download URL |
+| `source` | path inside the package; nested archives joined with `!` |
+| `sha256`, `size` | checksum and size of the stored file |
+| `ingested` | time of the ingest run that loaded the notice (one value per run) |
+
+Designed for millions of notices:
+
+- Lookups never load all metadata: by path directly (`db:get`), by `path`, `notice-publication-id`, `ojs` or `publication-date` through the attribute index, which is updated incrementally (`UPDINDEX`).
+- All writes run in batches of `basex.batch_size` notices, one transaction each.
+- `ingest` recreates both databases; `nondestructive-ingest` only writes entries for the files it loaded (other entries are kept).
 
 ```
 make show-meta DOC=00070581_2026.xml    # by document path
 make show-meta DOC=00070581-2026        # by notice publication number
-make metadata                           # rebuild from the stored notices
+make metadata                           # rebuild for all notices (batched)
 ```
 
-`make metadata` refreshes the notice-derived fields and keeps any previously stored ingest fields. It is also the way to add metadata to a database loaded before this feature existed; such entries then have no `month`/`package`/`source`/`sha256`/`size`.
+`make metadata` rebuilds the notice-derived attributes for every notice, keeps stored ingest attributes, removes entries of notices that no longer exist, and compacts the metadata database. It also migrates the single-map metadata of older versions (value resource `meta/documents` in the main database) and then deletes that map; `make check` reports when a migration is pending. `nondestructive-ingest` does this automatically when the metadata database is missing or a migration is pending.
 
-In XQuery:
+In XQuery (index-backed):
 
 ```xquery
-let $meta := db:get-value('ted', 'meta/documents')
-for $d in db:get('ted')
-where $meta(db:path($d))?publication-date = xs:date('2026-01-30+01:00')
-return db:path($d)
+(: notices published on a given day :)
+db:attribute('ted_meta', '2026-01-30+01:00', 'publication-date')/../@path ! db:get('ted', .)
+
+(: metadata of a notice :)
+db:get('ted_meta', '00070581_2026.xml')/doc
 ```
 
 ## Count notices per SDK version
@@ -167,7 +186,7 @@ Attribute and token indexes are disabled. The `*:` prefix is required because th
 | `make nondestructive-ingest MONTHS=...` | **Rebuilds** the indexes after adding documents (creates them if the database is new). |
 | `make ingest MONTHS=...` | **Creates** the indexes: the database is recreated with the options above. With the shared folder they are built during creation; otherwise documents are loaded one by one and the indexes are built once at the end (`OPTIMIZE ALL`). |
 | `make index-info` | Shows index status: `uptodate`, which indexes exist, include lists and related options (`casesens`, `diacritics`, `stemming`, `maxlen`, ...). |
-| `make optimize` | **Rebuilds** all indexes of the existing database with the configured options, without re-ingesting. Documents and the `meta/documents` metadata are kept. Takes about 80 s for 71,738 notices / 2.7 GB. |
+| `make optimize` | **Rebuilds** all indexes of the existing database with the configured options, without re-ingesting, and compacts the metadata database. Documents and metadata are kept. Takes about 80 s for 71,738 notices / 2.7 GB. |
 
 Indexes are not updated incrementally (`UPDINDEX` and `AUTOOPTIMIZE` are off), since every ingest recreates the database. Run `make optimize` when:
 
