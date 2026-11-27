@@ -64,8 +64,9 @@ count(db:get($db)[*/cbc:CustomizationID = $sdk])
 #   db path -> map { publication-date, ojs, notice-publication-id,      (from the notice)
 #                    month, package, source, sha256, size,             (from ingest)
 #                    ingested }
-# Values from the notice come first, then the current ingest info, then any previously
-# stored entry (so a rebuild keeps ingest details), then the ingest timestamp.
+# Values from the notice come first, then the current ingest info (files loaded in this
+# run also get a new "ingested" time), then any previously stored entry (so a rebuild or
+# a nondestructive ingest keeps the details of untouched documents).
 META_PATH = "meta/documents"
 BUILD_META = """
 declare namespace ext = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2";
@@ -93,7 +94,9 @@ return db:put-value($db, map:merge(
       if ($ojs) then map { "ojs": $ojs } else (),
       if ($npid) then map { "notice-publication-id": $npid } else ()
     )),
-    $info($p), $old($p), map { "ingested": $now }
+    $info($p),
+    if (map:contains($info, $p)) then map { "ingested": $now } else (),  (: loaded in this run :)
+    $old($p), map { "ingested": $now }
   ), map { "duplicates": "use-first" }))
 ), $path)
 """
@@ -149,6 +152,25 @@ db:create($db, if ($input = "") then () else $input, (), map {
 })
 """
 
+# Create the database (same options as ADMIN) only if it does not exist yet
+ENSURE_DB = """
+declare variable $db external;
+if (db:exists($db)) then () else db:create($db, (), (), map {
+  "textindex": true(), "attrindex": false(), "ftindex": true(),
+  "textinclude": "*:Name,*:CustomizationID", "ftinclude": "*:Name",
+  "updindex": false(), "autooptimize": false()
+})
+"""
+
+# Add or replace every *.xml of a directory visible to the BaseX server
+# (db:put replaces a document stored under the same path, db:add would duplicate it)
+PUT_DIR = """
+declare variable $db external;
+declare variable $dir external;
+for $f in file:list($dir, false(), "*.xml")
+return db:put($db, doc(file:resolve-path($f, $dir)), $f)
+"""
+
 # Rebuild indexes once after bulk load (documents added via PUT are not indexed incrementally)
 OPTIMIZE = """
 declare variable $db external;
@@ -189,6 +211,20 @@ class BaseX:
         """Drop/create the database; if server_input is a path visible to the
         BaseX server, all XML files below it are bulk-loaded and indexed."""
         self.query(ADMIN, {"db": self.db, "input": server_input})
+
+    def ensure_db(self):
+        """Create the database if it does not exist; returns True if it was created."""
+        existed = self.query("declare variable $db external; db:exists($db)",
+                             {"db": self.db}).strip() == "true"
+        if not existed:
+            self.query(ENSURE_DB, {"db": self.db})
+        return not existed
+
+    def put_dir(self, server_dir):
+        self.query(PUT_DIR, {"db": self.db, "dir": server_dir.rstrip("/") + "/"})
+
+    def count_docs(self):
+        return int(self.query(TOTAL_COUNT, {"db": self.db}).strip() or 0)
 
     def optimize_db(self):
         self.query(OPTIMIZE, {"db": self.db})
@@ -279,7 +315,11 @@ def clear_dir(d):
             shutil.rmtree(c) if c.is_dir() and not c.is_symlink() else c.unlink()
 
 
-def cmd_ingest(cfg, months):
+def cmd_ingest(cfg, months, recreate=True):
+    """Download, extract and load monthly packages.
+    recreate=True:  drop and recreate the database (ingest).
+    recreate=False: keep the database and its documents; add new notices and replace
+                    notices stored under the same name (nondestructive-ingest)."""
     tmp = Path(cfg["temp_dir"]).expanduser().resolve()
     bx = BaseX(cfg)
     server_tmp = cfg["basex"].get("server_temp_dir")  # temp_dir as seen by BaseX
@@ -304,6 +344,27 @@ def cmd_ingest(cfg, months):
             data = f.read_bytes()
             info.setdefault(f.name, {}).update(
                 {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+        if not recreate:
+            if bx.ensure_db():
+                print(f"Created database '{bx.db}'", file=sys.stderr)
+            before = bx.count_docs()
+            print(f"Adding to database '{bx.db}' ({before} documents)", file=sys.stderr)
+            if server_tmp:
+                bx.put_dir(server_tmp.rstrip("/") + "/xml")
+            else:
+                for i, f in enumerate(files, 1):
+                    bx.add(f.name, f.read_bytes())   # REST PUT replaces an existing path
+                    if i % 500 == 0:
+                        print(f"  ingested {i}/{len(files)}", file=sys.stderr)
+            print("Rebuilding indexes (OPTIMIZE ALL)", file=sys.stderr)
+            bx.optimize_db()
+            print("Updating document metadata", file=sys.stderr)
+            bx.build_meta(info)
+            after = bx.count_docs()
+            added = after - before
+            print(f"Loaded {len(files)} files into '{bx.db}': {added} added, "
+                  f"{len(files) - added} replaced; {after} documents in total", file=sys.stderr)
+            return
         print(f"Recreating database '{bx.db}'", file=sys.stderr)
         if server_tmp:
             # Bulk load straight from the shared folder; indexes built on create.
@@ -340,6 +401,76 @@ def cmd_query(cfg, name, output, fmt="xml"):
         print(f"Written to {output}", file=sys.stderr)
 
 
+CHECK_QUERY = """
+declare variable $db external;
+string-join((
+  "version: " || db:system()//version,
+  "user: " || user:current(),
+  "database exists: " || db:exists($db),
+  if (db:exists($db)) then (
+    let $i := db:info($db)
+    return ("documents: " || $i/databaseproperties/documents,
+            "size: " || $i/databaseproperties/size,
+            "indexes up to date: " || $i/databaseproperties/uptodate,
+            "metadata entries: " || (try { map:size(db:get-value($db, "meta/documents")) }
+                                     catch * { 0 }))
+  ) else ()
+), "&#10;")
+"""
+
+
+def cmd_check(cfg, timeout=10):
+    """Test connectivity step by step: server reachable, credentials, database.
+    Returns a process exit code (0 = OK)."""
+    b = cfg["basex"]
+    bx = BaseX(cfg)
+    print(f"Server:   {bx.rest}")
+    print(f"User:     {b['username']}  (TLS verification {'on' if bx.s.verify else 'off'})")
+    print(f"Database: {bx.db}")
+    # 1) reachability, without credentials
+    try:
+        r = requests.get(bx.rest, timeout=timeout, verify=bx.s.verify)
+    except requests.exceptions.SSLError as e:
+        print(f"FAIL  TLS error: {e}\n      set basex.verify_tls: false for self-signed certificates")
+        return 2
+    except requests.exceptions.ConnectionError as e:
+        print(f"FAIL  server not reachable: {e}\n      check basex.url and that BaseX is running")
+        return 2
+    except requests.exceptions.Timeout:
+        print(f"FAIL  no answer within {timeout} s")
+        return 2
+    if r.status_code not in (200, 401):
+        print(f"FAIL  unexpected HTTP {r.status_code} from {bx.rest}; is this the BaseX REST API?")
+        return 2
+    print("OK    server reachable")
+    # 2) credentials
+    try:
+        info = bx.s.post(bx.rest, timeout=timeout, headers={"Content-Type": "application/xml"},
+                         data=('<query xmlns="http://basex.org/rest"><text>'
+                               + escape(CHECK_QUERY) + f'</text><variable name="db" value={quoteattr(bx.db)}/>'
+                               + '</query>').encode("utf-8"))
+    except requests.RequestException as e:
+        print(f"FAIL  request failed: {e}")
+        return 2
+    if info.status_code == 401:
+        print("FAIL  authentication rejected; check basex.username / basex.password")
+        return 3
+    if not info.ok:
+        print(f"FAIL  query failed (HTTP {info.status_code}): {info.text.strip()}")
+        return 3
+    print("OK    authenticated")
+    # 3) database
+    for line in info.text.strip().splitlines():
+        print(f"      {line}")
+    if "database exists: false" in info.text:
+        print("WARN  database does not exist yet; run make ingest or make nondestructive-ingest")
+    elif "indexes up to date: false" in info.text:
+        print("WARN  indexes are not up to date; run make optimize")
+    else:
+        print("OK    database ready")
+    return 0
+
+
 def cmd_count_sdk(cfg, sdk):
     bx = BaseX(cfg)
     if sdk:
@@ -357,6 +488,10 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("ingest", help="download monthly packages and load into BaseX")
     i.add_argument("months", nargs="+", help="e.g. 2024-1 2024-2")
+    n = sub.add_parser("nondestructive-ingest",
+                       help="add packages to the existing database (created if missing); "
+                            "notices with the same name are replaced")
+    n.add_argument("months", nargs="+", help="e.g. 2024-1 2024-2")
     q = sub.add_parser("query", help="find efac:Organization by company name")
     q.add_argument("name")
     q.add_argument("-o", "--output", help="also write result to this file")
@@ -364,6 +499,7 @@ def main():
                    help="raw XML (default) or RDF Turtle")
     c = sub.add_parser("count-sdk", help="count notices per eForms SDK version (cbc:CustomizationID)")
     c.add_argument("sdk", nargs="?", help="exact value, e.g. eforms-sdk-1.13; omit to list all versions")
+    sub.add_parser("check", help="test connectivity: server, credentials, database status")
     sub.add_parser("total-count", help="total number of XML documents in the database")
     sub.add_parser("metadata", help="(re)build per-document metadata from the stored notices")
     sm = sub.add_parser("show-meta", help="show metadata of a document")
@@ -373,8 +509,12 @@ def main():
     a = p.parse_args()
     cfg = load_config(a.config)
     try:
+        if a.cmd == "check":
+            sys.exit(cmd_check(cfg))
         if a.cmd == "ingest":
             cmd_ingest(cfg, a.months)
+        elif a.cmd == "nondestructive-ingest":
+            cmd_ingest(cfg, a.months, recreate=False)
         elif a.cmd == "metadata":
             bx = BaseX(cfg)
             print(f"Building metadata of '{bx.db}'", file=sys.stderr)

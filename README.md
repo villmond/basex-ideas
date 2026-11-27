@@ -21,12 +21,51 @@ Requires [uv](https://docs.astral.sh/uv/). Edit `config.yaml`:
 make install
 ```
 
+Run `make` or `make help` to list all targets with their parameters and examples. Every target also accepts `CONFIG=<file>` (default `config.yaml`).
+
+Then verify the configuration:
+
+```
+make check
+```
+
+It tests the connection step by step and reports the database status:
+
+```
+Server:   https://basex.orb.local/rest
+User:     admin  (TLS verification off)
+Database: ted
+OK    server reachable
+OK    authenticated
+      version: 13.0
+      user: admin
+      database exists: true
+      documents: 71738
+      size: 2.7 GB
+      indexes up to date: true
+      metadata entries: 71738
+OK    database ready
+```
+
+| Result | Meaning / fix | Exit code (`ted_basex.py check`) |
+|---|---|---|
+| `FAIL server not reachable` | wrong `basex.url` (host/port) or BaseX not running | 2 |
+| `FAIL TLS error` | certificate not trusted; set `basex.verify_tls: false` for self-signed certificates | 2 |
+| `FAIL unexpected HTTP ...` | the URL does not point to the BaseX REST API | 2 |
+| `FAIL authentication rejected` | wrong `basex.username` / `basex.password` | 3 |
+| `WARN database does not exist yet` | connection is fine; run `make ingest` or `make nondestructive-ingest` | 0 |
+| `WARN indexes are not up to date` | connection is fine; run `make optimize` | 0 |
+
+Each request times out after 10 s. `make check` fails (non-zero exit) on any `FAIL`, so it can be used in scripts or CI. Use `make check CONFIG=other.yaml` to test another configuration.
+
 Make targets:
 
 | Target | Purpose |
 |---|---|
 | `install` | install dependencies (`uv sync`) |
-| `ingest MONTHS="..."` | download, extract and load packages; creates indexes and metadata |
+| `check` | test connectivity: server, credentials, database and index status |
+| `ingest MONTHS="..."` | download, extract and load packages into a recreated database; creates indexes and metadata |
+| `nondestructive-ingest MONTHS="..."` | same, but adds to the existing database (same-name notices replaced) |
 | `query NAME="..." [OUT=...] [FORMAT=xml\|ttl]` | find organizations by name (XML or RDF Turtle) |
 | `count-sdk [SDK=...]` | notices per eForms SDK version |
 | `total-count` | number of XML documents |
@@ -42,7 +81,21 @@ make ingest MONTHS="2024-1 2024-2"
 
 For each month it downloads `https://ted.europa.eu/packages/monthly/<month>`, extracts all `.xml` files at any nesting level (including nested archives) into one flat temp directory, drops and recreates the database, loads the files, then removes the temp directory.
 
-Note: the database is recreated on every run, so pass all months you want in a single invocation.
+Note: `ingest` recreates the database on every run, so pass all months you want in a single invocation, or use `nondestructive-ingest` to add months later.
+
+### Adding packages to an existing database
+
+```
+make nondestructive-ingest MONTHS="2026-3 2026-4"
+```
+
+Same parameters and download/extract steps as `ingest`, but the database is kept:
+
+- New notices are added. A notice stored under the same name (file names come from the publication number) is replaced, so re-running a month is safe and does not create duplicates. The summary line reports `added` / `replaced` / total.
+- The database is created with the standard index options if it does not exist.
+- Indexes are rebuilt afterwards (`OPTIMIZE ALL`; they are not updated incrementally). This takes about as long as `make optimize` on the full database.
+- Metadata is merged: files loaded in this run get new ingest details and `ingested` time; all other documents keep theirs.
+- With `basex.server_temp_dir`, files are loaded server-side with `db:put` (replacing same-name documents); otherwise one HTTP PUT per file.
 
 ## Query
 
@@ -109,13 +162,14 @@ Attribute and token indexes are disabled. The `*:` prefix is required because th
 
 | Task | What it does |
 |---|---|
+| `make nondestructive-ingest MONTHS=...` | **Rebuilds** the indexes after adding documents (creates them if the database is new). |
 | `make ingest MONTHS=...` | **Creates** the indexes: the database is recreated with the options above. With the shared folder they are built during creation; otherwise documents are loaded one by one and the indexes are built once at the end (`OPTIMIZE ALL`). |
 | `make index-info` | Shows index status: `uptodate`, which indexes exist, include lists and related options (`casesens`, `diacritics`, `stemming`, `maxlen`, ...). |
 | `make optimize` | **Rebuilds** all indexes of the existing database with the configured options, without re-ingesting. Documents and the `meta/documents` metadata are kept. Takes about 80 s for 71,738 notices / 2.7 GB. |
 
 Indexes are not updated incrementally (`UPDINDEX` and `AUTOOPTIMIZE` are off), since every ingest recreates the database. Run `make optimize` when:
 
-- `make index-info` reports `uptodate: false`, e.g. after adding documents to the database outside `make ingest`;
+- `make index-info` reports `uptodate: false`, e.g. after adding documents to the database outside `make ingest` / `make nondestructive-ingest`;
 - the index options in `ted_basex.py` (`ADMIN` / `OPTIMIZE`) were changed, e.g. a new element added to `textinclude`;
 - the database was created by an older version of this tool (for example without `*:CustomizationID`).
 
