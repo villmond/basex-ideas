@@ -50,9 +50,11 @@ OK    database ready
 | Result | Meaning / fix | Exit code (`ted_basex.py check`) |
 |---|---|---|
 | `FAIL server not reachable` | wrong `basex.url` (host/port) or BaseX not running | 2 |
-| `FAIL TLS error` | certificate not trusted; set `basex.verify_tls: false` for self-signed certificates | 2 |
+| `FAIL TLS error` + `the port does not speak HTTPS` | `https://` used on a plain-HTTP port (BaseX's default `8080` is HTTP); use `http://` in `basex.url`. The check tries the `http://` URL and says whether it answers | 2 |
+| `FAIL TLS error` + `certificate not trusted` | self-signed or unknown certificate; set `basex.verify_tls: false` | 2 |
 | `FAIL unexpected HTTP ...` | the URL does not point to the BaseX REST API | 2 |
 | `FAIL authentication rejected` | wrong `basex.username` / `basex.password` | 3 |
+| `FAIL shared folder: BaseX does not see ...` | `basex.server_temp_dir` is set but the BaseX server cannot see the local `temp_dir` there (missing or wrong bind mount); see [Fast bulk load](#fast-bulk-load-via-a-shared-folder) | 4 |
 | `WARN database does not exist yet` | connection is fine; run `make ingest` or `make nondestructive-ingest` | 0 |
 | `WARN indexes are not up to date` | connection is fine; run `make optimize` | 0 |
 
@@ -185,7 +187,9 @@ Set `basex.server_temp_dir` in `config.yaml` to the location of `temp_dir` **as 
 docker run ... -v /Users/Shared/Data/Workspaces/Workspace-OP/basex-ideas/tmp:/opt/basex/import ghcr.io/basexdb/basex
 ```
 
-with `temp_dir: ./tmp` and `server_temp_dir: /opt/basex/import`. Ingest then creates the database directly from that folder (indexes built during creation). If `server_temp_dir` is unset, it falls back to one HTTP PUT per file. The temp directory contents are cleared after ingest, but the directory itself is kept so the mount survives.
+with `temp_dir: ./tmp` and `server_temp_dir: /opt/basex/import`. Ingest then creates the database directly from that folder (indexes built during creation). If `server_temp_dir` is unset, it falls back to one HTTP PUT per file.
+
+The mount must map the **local** `temp_dir` (as an absolute path) to `server_temp_dir` on **the BaseX server named in `basex.url`**. When switching servers (e.g. `https://basex.orb.local` vs. `http://localhost:8080`), check that the other container has the same mount, or comment out `server_temp_dir`. `make check` tests this by writing a probe file locally and asking BaseX whether it sees it. Before loading, `ingest` and `nondestructive-ingest` also verify that the server sees the same number of extracted files; otherwise they stop with an explanation, without modifying the database. The temp directory contents are cleared after ingest, but the directory itself is kept so the mount survives.
 
 ## RDF / Turtle output
 

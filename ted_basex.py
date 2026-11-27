@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sys
 import tarfile
@@ -171,6 +172,12 @@ for $f in file:list($dir, false(), "*.xml")
 return db:put($db, doc(file:resolve-path($f, $dir)), $f)
 """
 
+# Number of *.xml files the BaseX server sees in a directory (-1 if it does not exist)
+SERVER_DIR_COUNT = """
+declare variable $dir external;
+if (file:is-dir($dir)) then count(file:list($dir, false(), "*.xml")) else -1
+"""
+
 # Rebuild indexes once after bulk load (documents added via PUT are not indexed incrementally)
 OPTIMIZE = """
 declare variable $db external;
@@ -219,6 +226,22 @@ class BaseX:
         if not existed:
             self.query(ENSURE_DB, {"db": self.db})
         return not existed
+
+    def server_file_exists(self, path):
+        return self.query("declare variable $p external; file:exists($p)",
+                          {"p": path}).strip() == "true"
+
+    def verify_shared_dir(self, server_dir, local_dir, expected):
+        """Fail before touching the database if the server does not see the files."""
+        n = int(self.query(SERVER_DIR_COUNT, {"dir": server_dir}).strip())
+        if n != expected:
+            seen = "does not exist" if n < 0 else f"contains {n} .xml files"
+            raise RuntimeError(
+                f"BaseX cannot see the extracted files: on the server {server_dir} {seen}, "
+                f"locally {local_dir} contains {expected}.\n"
+                f"  Mount {local_dir.parent} at {server_dir.rsplit('/', 1)[0]} in the BaseX "
+                f"container, or remove basex.server_temp_dir to load over HTTP.\n"
+                f"  The database '{self.db}' was not modified. Run 'make check' to test the shared folder.")
 
     def put_dir(self, server_dir):
         self.query(PUT_DIR, {"db": self.db, "dir": server_dir.rstrip("/") + "/"})
@@ -340,6 +363,8 @@ def cmd_ingest(cfg, months, recreate=True):
                 info[fname] = {"month": month, "package": url, "source": src}
             print(f"  extracted {n} XML files", file=sys.stderr)
         files = sorted(xml_dir.glob("*.xml"))
+        if server_tmp:  # make sure the server sees the same files before changing the database
+            bx.verify_shared_dir(server_tmp.rstrip("/") + "/xml", xml_dir, len(files))
         for f in files:
             data = f.read_bytes()
             info.setdefault(f.name, {}).update(
@@ -431,7 +456,22 @@ def cmd_check(cfg, timeout=10):
     try:
         r = requests.get(bx.rest, timeout=timeout, verify=bx.s.verify)
     except requests.exceptions.SSLError as e:
-        print(f"FAIL  TLS error: {e}\n      set basex.verify_tls: false for self-signed certificates")
+        print(f"FAIL  TLS error: {e}")
+        msg = str(e).lower()
+        plain = bx.rest.replace("https://", "http://", 1)
+        if not bx.s.verify or "record layer" in msg or "wrong version number" in msg:
+            # The TLS handshake itself failed: usually HTTPS sent to a plain-HTTP port
+            # (e.g. BaseX's default 8080), not an untrusted certificate.
+            hint = ""
+            if bx.rest.startswith("https://"):
+                try:
+                    if requests.get(plain, timeout=timeout).status_code in (200, 401):
+                        hint = f" (verified: {plain} answers)"
+                except requests.RequestException:
+                    pass
+            print(f"      the port does not speak HTTPS; use http:// in basex.url{hint}")
+        else:
+            print("      certificate not trusted; set basex.verify_tls: false for self-signed certificates")
         return 2
     except requests.exceptions.ConnectionError as e:
         print(f"FAIL  server not reachable: {e}\n      check basex.url and that BaseX is running")
@@ -462,13 +502,37 @@ def cmd_check(cfg, timeout=10):
     # 3) database
     for line in info.text.strip().splitlines():
         print(f"      {line}")
+    rc = 0
+    server_tmp = b.get("server_temp_dir")
+    if server_tmp:
+        # 4) shared folder: a probe file written locally must be visible to the server
+        local = Path(cfg["temp_dir"]).expanduser().resolve()
+        probe = f".basex-check-{os.getpid()}"
+        try:
+            local.mkdir(parents=True, exist_ok=True)
+            (local / probe).write_text("probe")
+            seen = bx.server_file_exists(server_tmp.rstrip("/") + "/" + probe)
+        except (OSError, RuntimeError, requests.RequestException) as e:
+            seen, err = False, e
+        else:
+            err = None
+        finally:
+            (local / probe).unlink(missing_ok=True)
+        if seen:
+            print(f"OK    shared folder: {local} is visible to BaseX as {server_tmp}")
+        else:
+            print(f"FAIL  shared folder: BaseX does not see {local} at {server_tmp}"
+                  + (f" ({err})" if err else ""))
+            print(f"      mount {local} at {server_tmp} in the BaseX container, "
+                  "or remove basex.server_temp_dir to load over HTTP")
+            rc = 4
     if "database exists: false" in info.text:
         print("WARN  database does not exist yet; run make ingest or make nondestructive-ingest")
     elif "indexes up to date: false" in info.text:
         print("WARN  indexes are not up to date; run make optimize")
     else:
         print("OK    database ready")
-    return 0
+    return rc
 
 
 def cmd_count_sdk(cfg, sdk):

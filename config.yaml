@@ -1,5 +1,6 @@
 basex:
   url: https://basex.orb.local   # REST API is served under <url>/rest
+# url: http://localhost:8080     # For SRV4DEV
   username: admin
   password: change-me
   database: ted
